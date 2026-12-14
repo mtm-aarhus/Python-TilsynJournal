@@ -15,6 +15,8 @@ import requests
 from azure.cosmos import CosmosClient
 from fpdf import FPDF
 
+from .pez_auth import login as pez_login
+
 
 # pylint: disable-next=unused-argument
 def process(orchestrator_connection: OrchestratorConnection, queue_element: QueueElement | None = None) -> None:
@@ -101,10 +103,10 @@ def process_henstilling(orchestrator_connection, data):
 
     # Login to PEZ and post comment
     pez_cred = orchestrator_connection.get_credential("PEZUI")
-    session = requests.Session()
-    access_token = pez_login(session, pez_cred.username, pez_cred.password)
-
-    post_pez_comment(session, access_token, case_uuid, pez_comment_text)
+    pez_totp_secret = orchestrator_connection.get_credential("PEZUISecret").password
+    with requests.Session() as session:
+        access_token = pez_login(session, pez_cred.username, pez_cred.password, pez_totp_secret)
+        post_pez_comment(session, access_token, case_uuid, pez_comment_text)
     orchestrator_connection.log_info(f"Posted PEZ comment for {item_id}: {pez_comment_text}")
 
 
@@ -224,42 +226,6 @@ def generate_inspection_pdf(initials, email, dt, selection, comment):
 
 
 # ─── PEZ helpers ─────────────────────────────────────────────────────────────
-
-def pez_login(session, username, password):
-    session.get("https://pez.giantleap.net/login", timeout=30).raise_for_status()
-
-    session.post(
-        "https://pez.giantleap.net/rest/public/initiate-login",
-        json={"username": username},
-        headers={
-            "accept": "application/json, text/plain, */*",
-            "content-type": "application/json;charset=UTF-8",
-            "origin": "https://pez.giantleap.net",
-            "referer": "https://pez.giantleap.net/login",
-        },
-        timeout=30,
-    ).raise_for_status()
-
-    resp = session.post(
-        "https://pez.giantleap.net/rest/oauth/token",
-        data={
-            "client_id": "web-client",
-            "grant_type": "password",
-            "username": username,
-            "password": password,
-        },
-        headers={
-            "accept": "application/json, text/plain, */*",
-            "content-type": "application/x-www-form-urlencoded",
-            "origin": "https://pez.giantleap.net",
-            "referer": "https://pez.giantleap.net/login",
-            "authorization": "Basic d2ViLWNsaWVudDp3ZWItY2xpZW50",
-        },
-        timeout=30,
-    )
-    resp.raise_for_status()
-    return resp.json()["access_token"]
-
 
 def post_pez_comment(session, access_token, case_uuid, comment_text):
     session.post(

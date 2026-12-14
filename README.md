@@ -26,6 +26,7 @@ Processes queue elements from the **TilsynJournal** queue, branching on item typ
 |------|----------|----------|
 | `AAKTilsynDB` | Cosmos URL | Cosmos key |
 | `PEZUI` | PEZ username | PEZ password |
+| `PEZUISecret` | — | Base32 TOTP setup key for the PEZ account |
 | `VejmanToken` | — | Vejman API token |
 
 ## Dependencies
