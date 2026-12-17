@@ -46,13 +46,16 @@ def totp_at(key, timestamp):
     return f"{number % 1_000_000:06d}"
 
 
-def current_totp(key):
+def current_totp(key, after_window=None):
     now = time.time()
-    remaining = 30 - now % 30
-    if remaining < 5:
-        time.sleep(remaining + 0.1)
+    window = int(now) // 30
+    earliest = (window + 1) * 30 if 30 - now % 30 < 5 else now
+    if after_window is not None:
+        earliest = max(earliest, (after_window + 1) * 30)
+    if earliest > now:
+        time.sleep(earliest - now + 0.1)
         now = time.time()
-    return totp_at(key, now)
+    return totp_at(key, now), int(now) // 30
 
 
 class LoginForms(HTMLParser):
@@ -263,8 +266,8 @@ def stopped_at(response, stage):
     )
 
 
-def login(session: requests.Session, username: str, password: str, totp_secret: str) -> str:
-    """Sign in with the robot credentials and return an access token."""
+def login_tokens(session: requests.Session, username: str, password: str, totp_secret: str) -> dict:
+    """Sign in with the robot credentials and return the token response."""
     key = totp_key(totp_secret)
     page = send(session, "GET", CALLBACK, "PEZ login page", params={"redirect": "/overview"})
     if page.status_code != 200:
@@ -307,13 +310,45 @@ def login(session: requests.Session, username: str, password: str, totp_secret: 
     if callback is None and target(response.url) == VISMA + "/totp":
         if response.status_code != 200:
             raise LoginError(f"Loading /totp returned HTTP {response.status_code}.")
-        code = current_totp(key)
-        submitted = submit_form(session, response, "/totp/auth", {"AuthCode": code})
-        response, callback = follow_redirects(session, submitted)
-        stage = "after TOTP submission"
-        if callback is None:
-            response, callback = continue_after_totp(session, response, authorize_params)
+        window = None
+        for attempt in range(2):
+            code, window = current_totp(key, after_window=window)
+            submitted = submit_form(session, response, "/totp/auth", {"AuthCode": code})
+            response, callback = follow_redirects(session, submitted)
+            stage = "after TOTP submission" if attempt == 0 else "after retry with a fresh TOTP"
+            if callback is None:
+                response, callback = continue_after_totp(session, response, authorize_params)
+            if callback is not None or attempt == 1:
+                break
+            if target(response.url) not in (VISMA + "/totp", VISMA + "/totp/auth"):
+                break
+            try:
+                read_form(response, "/totp/auth", {"AuthCode"})
+            except LoginError:
+                break
 
     if callback is None:
         raise stopped_at(response, stage)
-    return exchange_code(session, callback, state, verifier)["access_token"]
+    return exchange_code(session, callback, state, verifier)
+
+
+def login(session: requests.Session, username: str, password: str, totp_secret: str) -> str:
+    """Sign in with the robot credentials and return the access token."""
+    return login_tokens(session, username, password, totp_secret)["access_token"]
+
+
+def refresh_tokens(session: requests.Session, refresh_token: str) -> dict | None:
+    """Return renewed tokens, or None when Visma rejects the refresh grant."""
+    response = send(
+        session, "POST", TOKEN_URL, "Token refresh",
+        data={"grant_type": "refresh_token", "refresh_token": refresh_token, "client_id": CLIENT_ID},
+        headers={"Accept": "application/json", "Origin": PEZ},
+    )
+    if response.status_code == 400:
+        try:
+            result = response.json()
+        except ValueError:
+            result = None
+        if isinstance(result, dict) and result.get("error") == "invalid_grant":
+            return None
+    return require_access_token(json_response(response, "Token refresh"))

@@ -15,7 +15,8 @@ import requests
 from azure.cosmos import CosmosClient
 from fpdf import FPDF
 
-from .pez_auth import login as pez_login
+from .pez_auth import PEZ
+from .pez_token_cache import PEZTokenCache
 
 
 # pylint: disable-next=unused-argument
@@ -46,6 +47,16 @@ def process(orchestrator_connection: OrchestratorConnection, queue_element: Queu
 # ─── Henstilling → PEZ comment ──────────────────────────────────────────────
 
 def process_henstilling(orchestrator_connection, data):
+    prepared = prepare_henstilling_comment(orchestrator_connection, data)
+    if prepared is None:
+        return
+    case_uuid, comment = prepared
+    with requests.Session() as session:
+        post_pez_comment(PEZTokenCache(orchestrator_connection), session, case_uuid, comment)
+    orchestrator_connection.log_info(f"Posted PEZ comment for {data.get('id')}: {comment}")
+
+
+def prepare_henstilling_comment(orchestrator_connection, data):
     item_id = data.get("id")
     inspector_email = data.get("inspector_email", "")
     comment = data.get("comment", "")
@@ -99,15 +110,7 @@ def process_henstilling(orchestrator_connection, data):
             comment = comment[:max_comment].rstrip() + " (...)"
         parts.append(f"Kommentar: {comment}")
 
-    pez_comment_text = " | ".join(parts)
-
-    # Login to PEZ and post comment
-    pez_cred = orchestrator_connection.get_credential("PEZUI")
-    pez_totp_secret = orchestrator_connection.get_credential("PEZUISecret").password
-    with requests.Session() as session:
-        access_token = pez_login(session, pez_cred.username, pez_cred.password, pez_totp_secret)
-        post_pez_comment(session, access_token, case_uuid, pez_comment_text)
-    orchestrator_connection.log_info(f"Posted PEZ comment for {item_id}: {pez_comment_text}")
+    return case_uuid, " | ".join(parts)
 
 
 # ─── Permission → PDF + Vejman upload ────────────────────────────────────────
@@ -227,12 +230,11 @@ def generate_inspection_pdf(initials, email, dt, selection, comment):
 
 # ─── PEZ helpers ─────────────────────────────────────────────────────────────
 
-def post_pez_comment(session, access_token, case_uuid, comment_text):
-    session.post(
-        f"https://pez.giantleap.net/rest/tickets/cases/{case_uuid}/comments",
+def post_pez_comment(token_cache, session, case_uuid, comment_text):
+    token_cache.request(
+        session, "POST", f"{PEZ}/rest/tickets/cases/{case_uuid}/comments",
         headers={
             "accept": "application/json, text/plain, */*",
-            "authorization": f"Bearer {access_token}",
             "content-type": "application/json;charset=UTF-8",
             "x-bpid": "bp_aarhus",
             "x-gltlocale": "da",
